@@ -457,6 +457,25 @@ pub struct BasaltFrontendPacket {
     of_images: Option<Vec<OfImageData>>,
 }
 
+impl BasaltFrontendPacket {
+    /// Combine synchronized stereo frontends, retaining one IMU history.
+    pub fn append_rear(&mut self, rear: Self) {
+        assert_eq!(self.tracks.frame.frame_id, rear.tracks.frame.frame_id);
+        assert_eq!(self.tracks.frame.timestamp_ns, rear.tracks.frame.timestamp_ns);
+        for mut obs in rear.tracks.observations {
+            obs.camera_id += 2;
+            obs.track_id |= 1 << 63;
+            self.tracks.observations.push(obs);
+        }
+        if let (Some(images), Some(extra)) = (&mut self.of_images, rear.of_images) {
+            for mut image in extra {
+                image.camera_id += 2;
+                images.push(image);
+            }
+        }
+    }
+}
+
 /// The frontend half of [`BasaltVioEstimatorAdapter::into_stages`].
 #[derive(Debug)]
 pub struct BasaltVioFrontendStage {

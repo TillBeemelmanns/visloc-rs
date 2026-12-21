@@ -579,6 +579,8 @@ pub struct OnlineNfrMapper {
     /// any optimize pass moved it: the reference for
     /// [`OnlineMapperConfig::track_check_max_residual_deg`].
     reference_poses: std::collections::BTreeMap<u64, SE3>,
+    /// Accepted loop edges that involve the second stereo pair (cameras 2 and 3).
+    rear_edges: usize,
     /// Accepted loops' relative poses, under `pose_graph_loops`.
     pose_graph_edges: Vec<crate::mapper_pose_graph::LoopEdge>,
     /// `T_map_vio` of the last merged optimize, applied to newly ingested
@@ -710,6 +712,7 @@ impl OnlineNfrMapper {
             keyframe_rank: std::collections::BTreeMap::new(),
             next_keyframe_rank: 0,
             reference_poses: std::collections::BTreeMap::new(),
+            rear_edges: 0,
             pose_graph_edges: Vec::new(),
             map_from_vio: None,
             nearby_poses: BTreeMap::new(),
@@ -1174,27 +1177,40 @@ impl OnlineNfrMapper {
         if calibration.cameras.len() < 2 || self.config.cam0_only {
             return Ok(());
         }
+        for left in (0..calibration.cameras.len() as u16 - 1).step_by(2) {
+            self.match_pair(timestamp_ns, images, calibration, left)?;
+        }
+        Ok(())
+    }
+
+    fn match_pair(
+        &mut self,
+        timestamp_ns: i64,
+        images: &[OfImageData],
+        calibration: &BasaltCalibration,
+        left: u16,
+    ) -> Result<(), OnlineMapperError> {
         let camera_0 = calibration
-            .camera_to_imu(0)
+            .camera_to_imu(left)
             .ok_or(OnlineMapperError::MissingCamera {
                 timestamp_ns,
-                camera_id: 0,
+                camera_id: left,
             })?;
         let camera_1 = calibration
-            .camera_to_imu(1)
+            .camera_to_imu(left + 1)
             .ok_or(OnlineMapperError::MissingCamera {
                 timestamp_ns,
-                camera_id: 1,
+                camera_id: left + 1,
             })?;
         let t_0_1 = camera_0.inverse().compose(camera_1);
 
-        let Some(frame_id) = stereo_frame_id(timestamp_ns, images, 0) else {
+        let Some(frame_id) = stereo_frame_id(timestamp_ns, images, left) else {
             return Ok(());
         };
-        let left_id = TimeCamId::new(frame_id, 0);
+        let left_id = TimeCamId::new(frame_id, left);
         let right_id = TimeCamId::new(
-            stereo_frame_id(timestamp_ns, images, 1).unwrap_or(frame_id),
-            1,
+            stereo_frame_id(timestamp_ns, images, left + 1).unwrap_or(frame_id),
+            left + 1,
         );
         self.mapper
             .feature_corners
@@ -1589,6 +1605,9 @@ impl OnlineNfrMapper {
             if is_loop {
                 loop_count += 1;
                 if let Some(edge) = pose_graph_edge {
+                    if left_id.cam_id >= 2 || right_id.cam_id >= 2 {
+                        self.rear_edges += 1;
+                    }
                     self.pose_graph_edges.push(edge);
                 }
                 if self.config.loop_closure_factors {
@@ -1630,7 +1649,7 @@ impl OnlineNfrMapper {
         let Some(vio) = self.reference_poses.get(&query_id.frame_id) else {
             return;
         };
-        if self.config.loop_nearby_candidates == 0 || query_id.cam_id != 0 {
+        if self.config.loop_nearby_candidates == 0 || query_id.cam_id % 2 != 0 {
             return;
         }
         let query = self.nearby_correction.compose(vio);
@@ -1653,7 +1672,7 @@ impl OnlineNfrMapper {
         }
         near.sort_by(|a, b| a.0.total_cmp(&b.0));
         for (_, frame_id) in near.into_iter().take(self.config.loop_nearby_candidates) {
-            let id = TimeCamId::new(frame_id, 0);
+            let id = TimeCamId::new(frame_id, query_id.cam_id);
             if self.mapper.feature_corners.contains_key(&id)
                 && !candidates.iter().any(|c| TimeCamId::from(c.image) == id)
             {
@@ -1737,9 +1756,9 @@ impl OnlineNfrMapper {
         max_depth: f64,
     ) -> std::collections::BTreeMap<u64, Vector3<f64>> {
         let mut points = std::collections::BTreeMap::new();
-        let left_key = TimeCamId::new(image.frame_id, 0);
-        // The stereo pair is stored under (frame cam0, frame cam1).
-        let right_key = TimeCamId::new(image.frame_id, 1);
+        let left_key = TimeCamId::new(image.frame_id, image.cam_id & !1);
+        // Each consecutive pair shares a stereo depth lookup.
+        let right_key = TimeCamId::new(image.frame_id, image.cam_id | 1);
         let Some(data) = self.mapper.feature_match_data.get(&(left_key, right_key)) else {
             return points;
         };
@@ -1781,7 +1800,7 @@ impl OnlineNfrMapper {
             if s <= 0.0 || u <= 0.0 || point_0.norm() > max_depth {
                 continue;
             }
-            if image.cam_id == 0 {
+            if image.cam_id == left_key.cam_id {
                 points.insert(left_index, point_0);
             } else {
                 points.insert(right_index, rotation.transpose() * (point_0 - baseline));
@@ -1985,6 +2004,11 @@ impl OnlineNfrMapper {
             right: right_id.frame_id,
             relative,
         })
+    }
+
+    /// The pose-graph loop edges that involve the second stereo pair.
+    pub fn rear_edges(&self) -> usize {
+        self.rear_edges
     }
 
     /// The loops kept for the pose graph so far (`pose_graph_loops`).
