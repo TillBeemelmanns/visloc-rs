@@ -268,6 +268,7 @@ struct FramePyramids {
 /// Direct frame-to-frame KLT tracker with monotonic track IDs.
 #[derive(Debug, Clone)]
 pub struct DirectKltStream {
+    max_tracks_per_cell: usize,
     calibration: BasaltCalibration,
     config: DirectKltConfig,
     /// Opt-in multi-camera extensions; the default is the pinned frontend.
@@ -313,6 +314,7 @@ impl DirectKltStream {
             ));
         }
         Ok(Self {
+            max_tracks_per_cell: 0,
             detector: GridFastDetector::new(config.fast),
             calibration,
             config,
@@ -326,6 +328,12 @@ impl DirectKltStream {
             pyramid_scratch_cam0: Vec::new(),
             pyramid_scratch_cam1: Vec::new(),
         })
+    }
+
+    /// Driving backwards, points shrink towards the image centre and never leave it: without a limit they
+    /// pile up there (10x the compute time) and no keyframe gets due. 0: no limit.
+    pub fn set_max_tracks_per_cell(&mut self, max: usize) {
+        self.max_tracks_per_cell = max;
     }
 
     /// Enables the opt-in multi-camera frontend extensions.  Passing
@@ -767,6 +775,24 @@ impl DirectKltStream {
                 }
                 timing.finish(TimingBucket::FrontendFastReplenish, cam1_started);
             }
+        }
+
+        if self.max_tracks_per_cell > 0 {
+            let mut count = std::collections::HashMap::new();
+            let cell = self.config.fast.cell_size as f32;
+            // Ascending ids: the oldest tracks of a cell stay.
+            current_tracks.retain(|_, track| {
+                let Some(p) = track.cam0.map(|cam0| *cam0.translation()) else {
+                    return true;
+                };
+                let n = count
+                    .entry(((p.x / cell) as i32, (p.y / cell) as i32))
+                    .or_insert(0);
+                *n += 1;
+                *n <= self.max_tracks_per_cell
+            });
+            created_track_ids.retain(|id| current_tracks.contains_key(id));
+            retained_track_ids.retain(|id| current_tracks.contains_key(id));
         }
 
         let output_started = timing.start();

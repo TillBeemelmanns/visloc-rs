@@ -4105,6 +4105,10 @@ impl BasaltVioEstimator {
             })
     }
 
+    pub fn request_keyframe(&mut self) {
+        self.take_kf = true;
+    }
+
     fn decide_keyframe(&mut self, connected: usize, unconnected: usize) -> bool {
         let total = connected + unconnected;
         if total > 0 {

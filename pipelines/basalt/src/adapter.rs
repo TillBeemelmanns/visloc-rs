@@ -467,6 +467,11 @@ pub struct BasaltVioFrontendStage {
 }
 
 impl BasaltVioFrontendStage {
+    /// See [`DirectKltStream::set_max_tracks_per_cell`].
+    pub fn set_max_tracks_per_cell(&mut self, max: usize) {
+        self.frontend.set_max_tracks_per_cell(max);
+    }
+
     /// Captures each frame's raw images in its packet so that
     /// [`BasaltVioEstimatorStage::process`] runs the MargData-retaining
     /// estimator path (keyframe images and marginalization data for an
@@ -556,6 +561,11 @@ impl BasaltVioEstimatorStage {
             imu_count,
         })
     }
+    /// Makes the next frame a keyframe.
+    pub fn request_keyframe(&mut self) {
+        self.estimator.request_keyframe();
+    }
+
     /// Queues a factor from outside the VIO on an active frame (see
     /// [`BasaltVioEstimator::add_external_factor`]).
     pub fn add_external_factor(&mut self, factor: crate::vio::ExternalFactor) {
