@@ -39,7 +39,7 @@
 //!    reported trajectory's last optimization is not distinguishable from
 //!    the offline path's.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
@@ -149,6 +149,11 @@ pub enum OnlineMapperError {
 /// capped approximation of it.
 #[derive(Debug, Clone)]
 pub struct OnlineMapperConfig {
+    /// Also match each new keyframe against this many of the keyframes nearest to it in the map (other than
+    /// the last `loop_gap_keyframes`), within this radius [m] and 30 degrees of heading: after thousands of
+    /// keyframes in a forest, the few most similar ones by bag of words are rarely those of the same place.
+    pub loop_nearby_candidates: usize,
+    pub loop_nearby_radius_m: f64,
     /// Full sorted raw IMU stream, used only when `imu_preintegration_weight > 0.0`.
     /// Empty by default; no sample copies or scans when unused.
     pub imu_samples: Arc<[ImuSample]>,
@@ -459,6 +464,8 @@ pub struct OnlineMapperConfig {
 impl Default for OnlineMapperConfig {
     fn default() -> Self {
         Self {
+            loop_nearby_candidates: 0,
+            loop_nearby_radius_m: 5.0,
             imu_samples: Arc::from([]),
             imu_preintegration_weight: 0.0,
             joint_vi_ba_weight: 0.0,
@@ -578,6 +585,8 @@ pub struct OnlineNfrMapper {
     /// keyframe poses under
     /// [`OnlineMapperConfig::propagate_merge_correction`].
     map_from_vio: Option<SE3>,
+    nearby_poses: BTreeMap<u64, SE3>,
+    nearby_correction: SE3,
     config: OnlineMapperConfig,
     last_imu_factor_keyframe: Option<u64>,
     // Cumulative history; poses are looked up afresh at each optimize pass.
@@ -703,6 +712,8 @@ impl OnlineNfrMapper {
             reference_poses: std::collections::BTreeMap::new(),
             pose_graph_edges: Vec::new(),
             map_from_vio: None,
+            nearby_poses: BTreeMap::new(),
+            nearby_correction: SE3::identity(),
             hash_index: std::collections::BTreeMap::new(),
             pending_optimizer: None,
             last_optimize_started_at: None,
@@ -1334,6 +1345,9 @@ impl OnlineNfrMapper {
             candidates.len()
         );
 
+        let mut candidates = candidates;
+        self.add_nearby_candidates(query_id, &mut candidates);
+
         // Per-candidate descriptor matching + 5-point RANSAC dominates
         // per-packet wall time (~0.5s/packet of the ~2.4s total measured on
         // a full MH_01 --pipeline run, vs ~0.1s/packet for detection) and is
@@ -1604,6 +1618,51 @@ impl OnlineNfrMapper {
             "match_new_keyframe: query={query_id:?} accepted={accepted_count} loops={loop_count}"
         );
         (accepted_count, loop_count)
+    }
+
+    /// The solved pose graph, for `loop_nearby_candidates`; `correction` moves newer keyframes' VIO poses into it.
+    pub fn set_nearby_poses(&mut self, poses: BTreeMap<u64, SE3>, correction: SE3) {
+        self.nearby_poses = poses;
+        self.nearby_correction = correction;
+    }
+
+    fn add_nearby_candidates(&self, query_id: TimeCamId, candidates: &mut Vec<BowQueryCandidate>) {
+        let Some(vio) = self.reference_poses.get(&query_id.frame_id) else {
+            return;
+        };
+        if self.config.loop_nearby_candidates == 0 || query_id.cam_id != 0 {
+            return;
+        }
+        let query = self.nearby_correction.compose(vio);
+        let rank = |id: u64| self.keyframe_rank.get(&id).copied();
+        let Some(query_rank) = rank(query_id.frame_id) else {
+            return;
+        };
+        let mut near = Vec::new();
+        for (&id, pose) in self.reference_poses.range(..query_id.frame_id) {
+            if !rank(id).is_some_and(|r| query_rank.abs_diff(r) > self.config.loop_gap_keyframes) {
+                continue;
+            }
+            let pose = self.nearby_poses.get(&id).unwrap_or(pose);
+            let distance = (pose.translation - query.translation).norm();
+            if distance < self.config.loop_nearby_radius_m
+                && pose.rotation.angle_to(&query.rotation) < 30.0_f64.to_radians()
+            {
+                near.push((distance, id));
+            }
+        }
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, frame_id) in near.into_iter().take(self.config.loop_nearby_candidates) {
+            let id = TimeCamId::new(frame_id, 0);
+            if self.mapper.feature_corners.contains_key(&id)
+                && !candidates.iter().any(|c| TimeCamId::from(c.image) == id)
+            {
+                candidates.push(BowQueryCandidate {
+                    image: MapperImageId::from(id),
+                    score: 0.0,
+                });
+            }
+        }
     }
 
     /// Angular disagreement (degrees) between a loop match's two-view RANSAC
